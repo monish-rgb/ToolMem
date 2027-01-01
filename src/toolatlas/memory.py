@@ -3,8 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -154,6 +157,10 @@ class ToolMemory:
     ``read_only=True`` opens the database through SQLite URI ``mode=ro`` with
     ``PRAGMA query_only=ON`` and rejects every mutation, so evaluation memory
     is physically frozen (plan Phase 5).
+
+    Multiple processes may share one writable database: mutations reload the
+    latest snapshot under SQLite's reserved lock before saving, and reads
+    reload so quarantined or newly written traces are visible immediately.
     """
 
     def __init__(self, path: str | Path | None = None, read_only: bool = False) -> None:
@@ -163,11 +170,32 @@ class ToolMemory:
         self._store = SQLiteStore(self.path, read_only=read_only) if self.path else None
         if read_only and self._store is None:
             raise ValueError("read_only memory requires a database path")
+        self._write_db: sqlite3.Connection | None = None
+        self._generation = 0
         self.tools: dict[str, ToolNode] = {}
         self.traces: dict[str, TraceNode] = {}
         self.strategies: dict[str, StrategyNode] = {}
         self.executions: dict[str, ExecutionRecord] = {}
         if self._store:
+            self._load()
+
+    @contextmanager
+    def _write_session(self) -> Iterator[None]:
+        """Reload the latest snapshot under a cross-process write lock."""
+        if not self._store:
+            yield
+            return
+        with self._store.write_transaction() as db:
+            self._write_db = db
+            try:
+                self._load()
+                yield
+            finally:
+                self._write_db = None
+
+    def _refresh_for_read(self) -> None:
+        """Pick up commits from other processes before serving memory."""
+        if self._store and self._write_db is None:
             self._load()
 
     def _require_writable(self, operation: str) -> None:
@@ -179,21 +207,22 @@ class ToolMemory:
         """Register schemas and invalidate knowledge learned against older ones."""
         self._require_writable("register_tools")
         with self._lock:
-            for spec in specs:
-                fingerprint = _fingerprint(spec)
-                node = self.tools.get(spec.name)
-                if node and node.schema_fingerprint and node.schema_fingerprint != fingerprint:
-                    self._mark_tool_memory_stale(spec.name)
-                if node is None:
-                    node = ToolNode(name=spec.name)
-                    self.tools[spec.name] = node
-                node.description = spec.description
-                node.input_schema = spec.input_schema
-                node.version = spec.version
-                node.provider = spec.provider
-                node.schema_fingerprint = fingerprint
-                node.status = "active"
-            self.save()
+            with self._write_session():
+                for spec in specs:
+                    fingerprint = _fingerprint(spec)
+                    node = self.tools.get(spec.name)
+                    if node and node.schema_fingerprint and node.schema_fingerprint != fingerprint:
+                        self._mark_tool_memory_stale(spec.name)
+                    if node is None:
+                        node = ToolNode(name=spec.name)
+                        self.tools[spec.name] = node
+                    node.description = spec.description
+                    node.input_schema = spec.input_schema
+                    node.version = spec.version
+                    node.provider = spec.provider
+                    node.schema_fingerprint = fingerprint
+                    node.status = "active"
+                self.save()
 
     def induce(self, task_id: str, summary: str, rollouts: list[Rollout], *,
                task_level_tips: list[str] | None = None,
@@ -215,148 +244,165 @@ class ToolMemory:
         if not task_id.strip() or not summary.strip():
             raise ValueError("task_id and summary are required")
         with self._lock:
-            for rollout in rollouts:
-                if not rollout.verifier_type.strip():
-                    raise ValueError("every rollout requires a verifier_type")
-                if not rollout.execution_id:
-                    rollout.execution_id = f"run_{uuid.uuid4().hex}"
-                self.executions[rollout.execution_id] = ExecutionRecord(
-                    execution_id=rollout.execution_id,
-                    task_id=task_id,
-                    resolved=rollout.resolved,
-                    verifier_type=rollout.verifier_type,
-                    verified_at=rollout.verified_at,
-                    observation=_generic_rationale(rollout.observation),
+            with self._write_session():
+                self._induce_locked(
+                    task_id, summary, rollouts,
+                    task_level_tips=task_level_tips,
+                    step_rationales=step_rationales,
+                    induction=induction,
+                    known_tools=known_tools,
+                )
+                return self.traces[task_id]
+
+    def _induce_locked(
+        self, task_id: str, summary: str, rollouts: list[Rollout], *,
+        task_level_tips: list[str] | None,
+        step_rationales: list[str] | None,
+        induction: str,
+        known_tools: list[str] | None,
+    ) -> TraceNode:
+        for rollout in rollouts:
+            if not rollout.verifier_type.strip():
+                raise ValueError("every rollout requires a verifier_type")
+            if not rollout.execution_id:
+                rollout.execution_id = f"run_{uuid.uuid4().hex}"
+            self.executions[rollout.execution_id] = ExecutionRecord(
+                execution_id=rollout.execution_id,
+                task_id=task_id,
+                resolved=rollout.resolved,
+                verifier_type=rollout.verifier_type,
+                verified_at=rollout.verified_at,
+                observation=_generic_rationale(rollout.observation),
+            )
+
+        successful = [rollout for rollout in rollouts if rollout.resolved]
+        backbone = min(successful or rollouts, key=lambda rollout: len(rollout.steps))
+        total_steps = len(backbone.steps)
+        if step_rationales is not None:
+            if len(step_rationales) != total_steps:
+                raise ValueError(
+                    f"step_rationales has {len(step_rationales)} entries for "
+                    f"{total_steps} backbone steps")
+            used_tool_set = {step.tool for rollout in rollouts for step in rollout.steps}
+            universe = set(known_tools) if known_tools else used_tool_set
+            cleaned_rationales = []
+            for position, raw in enumerate(step_rationales):
+                cleaned = _generic_rationale(raw or "")
+                if not cleaned:
+                    raise ValueError(f"step rationale {position} is empty after sanitization")
+                strangers = [
+                    name for name in universe - {backbone.steps[position].tool}
+                    if re.search(rf"\b{re.escape(name)}\b", cleaned)]
+                if strangers:
+                    raise ValueError(
+                        f"step rationale {position} references tools outside its step: {strangers}")
+                cleaned_rationales.append(cleaned)
+            neutral_steps = [
+                ExecutionStep(step.tool, rationale)
+                for step, rationale in zip(backbone.steps, cleaned_rationales)
+            ]
+        else:
+            neutral_steps = [
+                ExecutionStep(
+                    step.tool,
+                    _intent_rationale(step.tool, step.rationale, position, total_steps),
+                )
+                for position, step in enumerate(backbone.steps)
+            ]
+        used_tools = _unique(step.tool for rollout in rollouts for step in rollout.steps)
+        if task_level_tips is not None:
+            distilled_tips = _unique(
+                _generic_rationale(tip) for tip in task_level_tips if (tip or "").strip())
+            distilled_tips = [tip for tip in distilled_tips if tip][:5]
+        else:
+            distilled_tips = self._distill_tips(rollouts)
+        success_count = len(successful)
+        failure_count = len(rollouts) - success_count
+        fingerprints = {
+            name: self.tools.get(name, ToolNode(name=name)).schema_fingerprint
+            for name in used_tools
+        }
+        if induction not in ("deterministic", "llm-reflected"):
+            raise ValueError(f"unknown induction provenance: {induction!r}")
+        trace = TraceNode(
+            qid=task_id,
+            summary=summary,
+            agent_neutral_trace=neutral_steps,
+            task_level_tips=distilled_tips,
+            tools=used_tools,
+            source_executions=[rollout.execution_id for rollout in rollouts],
+            success_count=success_count,
+            failure_count=failure_count,
+            confidence=_confidence(success_count, failure_count),
+            status="active",
+            tool_fingerprints=fingerprints,
+            last_verified_at=max(rollout.verified_at for rollout in rollouts),
+            induction=induction,
+        )
+        self.traces[task_id] = trace
+
+        for tool_name in used_tools:
+            node = self.tools.setdefault(tool_name, ToolNode(name=tool_name))
+            if task_id not in node.traces:
+                node.traces.append(task_id)
+            successful_steps = [
+                step for rollout in successful for step in rollout.steps if step.tool == tool_name
+            ]
+            sources = [
+                rollout.execution_id for rollout in successful
+                if tool_name in {candidate.tool for candidate in rollout.steps}
+            ]
+            for step in successful_steps:
+                self._merge_entry(
+                    node.affordances,
+                    f"Reliably supports workflows that {_generic_rationale(step.rationale).lower()}",
+                    task_id,
+                    sources,
+                    successes=1,
+                    failures=0,
+                    fingerprint=node.schema_fingerprint,
+                )
+            failed = [
+                rollout for rollout in rollouts
+                if not rollout.resolved and tool_name in {step.tool for step in rollout.steps}
+            ]
+            for rollout in failed:
+                caution = _generic_rationale(
+                    rollout.observation or "the attempted inputs were not supported"
+                )
+                self._merge_entry(
+                    node.boundaries,
+                    f"Avoid or validate when {caution.lower()}",
+                    task_id,
+                    [rollout.execution_id],
+                    successes=0,
+                    failures=1,
+                    fingerprint=node.schema_fingerprint,
+                    boundary=True,
                 )
 
-            successful = [rollout for rollout in rollouts if rollout.resolved]
-            backbone = min(successful or rollouts, key=lambda rollout: len(rollout.steps))
-            total_steps = len(backbone.steps)
-            if step_rationales is not None:
-                if len(step_rationales) != total_steps:
-                    raise ValueError(
-                        f"step_rationales has {len(step_rationales)} entries for "
-                        f"{total_steps} backbone steps")
-                used_tool_set = {step.tool for rollout in rollouts for step in rollout.steps}
-                universe = set(known_tools) if known_tools else used_tool_set
-                cleaned_rationales = []
-                for position, raw in enumerate(step_rationales):
-                    cleaned = _generic_rationale(raw or "")
-                    if not cleaned:
-                        raise ValueError(f"step rationale {position} is empty after sanitization")
-                    strangers = [
-                        name for name in universe - {backbone.steps[position].tool}
-                        if re.search(rf"\b{re.escape(name)}\b", cleaned)]
-                    if strangers:
-                        raise ValueError(
-                            f"step rationale {position} references tools outside its step: {strangers}")
-                    cleaned_rationales.append(cleaned)
-                neutral_steps = [
-                    ExecutionStep(step.tool, rationale)
-                    for step, rationale in zip(backbone.steps, cleaned_rationales)
-                ]
-            else:
-                neutral_steps = [
-                    ExecutionStep(
-                        step.tool,
-                        _intent_rationale(step.tool, step.rationale, position, total_steps),
-                    )
-                    for position, step in enumerate(backbone.steps)
-                ]
-            used_tools = _unique(step.tool for rollout in rollouts for step in rollout.steps)
-            if task_level_tips is not None:
-                distilled_tips = _unique(
-                    _generic_rationale(tip) for tip in task_level_tips if (tip or "").strip())
-                distilled_tips = [tip for tip in distilled_tips if tip][:5]
-            else:
-                distilled_tips = self._distill_tips(rollouts)
-            success_count = len(successful)
-            failure_count = len(rollouts) - success_count
-            fingerprints = {
-                name: self.tools.get(name, ToolNode(name=name)).schema_fingerprint
-                for name in used_tools
-            }
-            if induction not in ("deterministic", "llm-reflected"):
-                raise ValueError(f"unknown induction provenance: {induction!r}")
-            trace = TraceNode(
-                qid=task_id,
-                summary=summary,
-                agent_neutral_trace=neutral_steps,
-                task_level_tips=distilled_tips,
-                tools=used_tools,
-                source_executions=[rollout.execution_id for rollout in rollouts],
-                success_count=success_count,
-                failure_count=failure_count,
-                confidence=_confidence(success_count, failure_count),
-                status="active",
-                tool_fingerprints=fingerprints,
-                last_verified_at=max(rollout.verified_at for rollout in rollouts),
-                induction=induction,
-            )
-            self.traces[task_id] = trace
+        successful_tools = _unique(
+            step.tool for rollout in successful for step in rollout.steps
+        )
+        if len(successful_tools) > 1:
+            successful_ids = [rollout.execution_id for rollout in successful]
+            for tool_name in successful_tools:
+                peers = [name for name in successful_tools if name != tool_name]
+                self._merge_entry(
+                    self.tools[tool_name].co_usage,
+                    f"Compose with {', '.join(peers)} for multi-step workflows",
+                    task_id,
+                    successful_ids,
+                    successes=max(1, success_count),
+                    failures=0,
+                    fingerprint=self.tools[tool_name].schema_fingerprint,
+                    related_tools=peers,
+                )
 
-            for tool_name in used_tools:
-                node = self.tools.setdefault(tool_name, ToolNode(name=tool_name))
-                if task_id not in node.traces:
-                    node.traces.append(task_id)
-                successful_steps = [
-                    step for rollout in successful for step in rollout.steps if step.tool == tool_name
-                ]
-                sources = [
-                    rollout.execution_id for rollout in successful
-                    if tool_name in {candidate.tool for candidate in rollout.steps}
-                ]
-                for step in successful_steps:
-                    self._merge_entry(
-                        node.affordances,
-                        f"Reliably supports workflows that {_generic_rationale(step.rationale).lower()}",
-                        task_id,
-                        sources,
-                        successes=1,
-                        failures=0,
-                        fingerprint=node.schema_fingerprint,
-                    )
-                failed = [
-                    rollout for rollout in rollouts
-                    if not rollout.resolved and tool_name in {step.tool for step in rollout.steps}
-                ]
-                for rollout in failed:
-                    caution = _generic_rationale(
-                        rollout.observation or "the attempted inputs were not supported"
-                    )
-                    self._merge_entry(
-                        node.boundaries,
-                        f"Avoid or validate when {caution.lower()}",
-                        task_id,
-                        [rollout.execution_id],
-                        successes=0,
-                        failures=1,
-                        fingerprint=node.schema_fingerprint,
-                        boundary=True,
-                    )
-
-            successful_tools = _unique(
-                step.tool for rollout in successful for step in rollout.steps
-            )
-            if len(successful_tools) > 1:
-                successful_ids = [rollout.execution_id for rollout in successful]
-                for tool_name in successful_tools:
-                    peers = [name for name in successful_tools if name != tool_name]
-                    self._merge_entry(
-                        self.tools[tool_name].co_usage,
-                        f"Compose with {', '.join(peers)} for multi-step workflows",
-                        task_id,
-                        successful_ids,
-                        successes=max(1, success_count),
-                        failures=0,
-                        fingerprint=self.tools[tool_name].schema_fingerprint,
-                        related_tools=peers,
-                    )
-
-            self._rebuild_trace_edges()
-            self._induce_strategies()
-            self.save()
-            return trace
+        self._rebuild_trace_edges()
+        self._induce_strategies()
+        self.save()
+        return trace
 
     def guide(
         self,
@@ -388,6 +434,7 @@ class ToolMemory:
         if embed_mode == "embedding" and embedder is None:
             raise ValueError("embed_mode='embedding' requires an embedder")
         with self._lock:
+            self._refresh_for_read()
             candidates = [
                 node for node in self.traces.values()
                 if self._trace_is_current(node, max_age_days=max_age_days)
@@ -609,46 +656,52 @@ class ToolMemory:
         if not verifier_type.strip():
             raise ValueError("verifier_type is required")
         with self._lock:
-            trace = self.traces.get(task_id)
-            if not trace:
-                raise ValueError(f"unknown trace: {task_id}")
-            execution_id = f"run_{uuid.uuid4().hex}"
-            now = utc_now()
-            self.executions[execution_id] = ExecutionRecord(
-                execution_id, task_id, resolved, verifier_type, now,
-                _generic_rationale(observation),
-            )
-            trace.source_executions.append(execution_id)
-            trace.success_count += int(resolved)
-            trace.failure_count += int(not resolved)
-            trace.confidence = _confidence(trace.success_count, trace.failure_count)
-            trace.last_verified_at = now
-            trace.status = "active" if resolved else "invalid"
-            trace.status_reason = "" if resolved else (observation or "re-verification failed")
-            trace.tool_fingerprints = {
-                tool: self.tools[tool].schema_fingerprint
-                for tool in trace.tools if tool in self.tools
-            }
-            for tool_name in trace.tools:
-                node = self.tools.get(tool_name)
-                if not node:
-                    continue
-                for entry in node.affordances + node.boundaries + node.co_usage:
-                    if task_id in entry.source_queries:
-                        entry.source_executions.append(execution_id)
-                        entry.success_count += int(resolved)
-                        entry.failure_count += int(not resolved)
-                        entry.confidence = _confidence(
-                            entry.success_count,
-                            entry.failure_count,
-                            boundary=entry in node.boundaries,
-                        )
-                        entry.status = "active" if resolved else "invalid"
-                        entry.last_verified_at = now
-                        entry.tool_fingerprint = node.schema_fingerprint
-            self._induce_strategies()
-            self.save()
-            return trace
+            with self._write_session():
+                return self._reverify_trace_locked(task_id, resolved, verifier_type, observation)
+
+    def _reverify_trace_locked(
+        self, task_id: str, resolved: bool, verifier_type: str, observation: str
+    ) -> TraceNode:
+        trace = self.traces.get(task_id)
+        if not trace:
+            raise ValueError(f"unknown trace: {task_id}")
+        execution_id = f"run_{uuid.uuid4().hex}"
+        now = utc_now()
+        self.executions[execution_id] = ExecutionRecord(
+            execution_id, task_id, resolved, verifier_type, now,
+            _generic_rationale(observation),
+        )
+        trace.source_executions.append(execution_id)
+        trace.success_count += int(resolved)
+        trace.failure_count += int(not resolved)
+        trace.confidence = _confidence(trace.success_count, trace.failure_count)
+        trace.last_verified_at = now
+        trace.status = "active" if resolved else "invalid"
+        trace.status_reason = "" if resolved else (observation or "re-verification failed")
+        trace.tool_fingerprints = {
+            tool: self.tools[tool].schema_fingerprint
+            for tool in trace.tools if tool in self.tools
+        }
+        for tool_name in trace.tools:
+            node = self.tools.get(tool_name)
+            if not node:
+                continue
+            for entry in node.affordances + node.boundaries + node.co_usage:
+                if task_id in entry.source_queries:
+                    entry.source_executions.append(execution_id)
+                    entry.success_count += int(resolved)
+                    entry.failure_count += int(not resolved)
+                    entry.confidence = _confidence(
+                        entry.success_count,
+                        entry.failure_count,
+                        boundary=entry in node.boundaries,
+                    )
+                    entry.status = "active" if resolved else "invalid"
+                    entry.last_verified_at = now
+                    entry.tool_fingerprint = node.schema_fingerprint
+        self._induce_strategies()
+        self.save()
+        return trace
 
     def set_trace_status(self, task_id: str, status: str, reason: str) -> TraceNode:
         """Governance hook to quarantine or invalidate memory with an audit reason."""
@@ -658,17 +711,23 @@ class ToolMemory:
         if not reason.strip():
             raise ValueError("a governance reason is required")
         with self._lock:
-            if task_id not in self.traces:
-                raise ValueError(f"unknown trace: {task_id}")
-            self.traces[task_id].status = status
-            self.traces[task_id].status_reason = _generic_rationale(reason)
-            self._induce_strategies()
-            self.save()
-            return self.traces[task_id]
+            with self._write_session():
+                if task_id not in self.traces:
+                    raise ValueError(f"unknown trace: {task_id}")
+                self.traces[task_id].status = status
+                self.traces[task_id].status_reason = _generic_rationale(reason)
+                self._induce_strategies()
+                self.save()
+                return self.traces[task_id]
 
     def refresh_status(self, max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> dict[str, Any]:
         if max_age_days < 1:
             raise ValueError("max_age_days must be positive")
+        with self._lock:
+            self._refresh_for_read()
+            return self._refresh_status_locked(max_age_days)
+
+    def _refresh_status_locked(self, max_age_days: int) -> dict[str, Any]:
         stale_traces = [
             qid for qid, trace in self.traces.items()
             if not self._trace_is_current(trace, max_age_days=max_age_days)
@@ -687,6 +746,11 @@ class ToolMemory:
         }
 
     def stats(self) -> dict[str, int]:
+        with self._lock:
+            self._refresh_for_read()
+            return self._stats_locked()
+
+    def _stats_locked(self) -> dict[str, int]:
         return {
             "tools": len(self.tools),
             "traces": len(self.traces),
@@ -701,18 +765,22 @@ class ToolMemory:
         }
 
     def tool_details(self, name: str) -> dict[str, Any] | None:
-        node = self.tools.get(name)
-        return asdict(node) if node else None
+        with self._lock:
+            self._refresh_for_read()
+            node = self.tools.get(name)
+            return asdict(node) if node else None
 
     def store_embedding(self, qid: str, model: str, version: str,
                         vector: list[float]) -> None:
         """Cache one provider vector for a known trace (writable only)."""
         self._require_writable("store_embedding")
-        if qid not in self.traces:
-            raise ValueError(f"unknown trace: {qid}")
         if self._store is None:
             raise ValueError("embedding cache requires a database-backed memory")
-        self._store.save_embedding(qid, model, version, vector)
+        with self._lock:
+            with self._write_session():
+                if qid not in self.traces:
+                    raise ValueError(f"unknown trace: {qid}")
+                self._store.save_embedding(qid, model, version, vector, db=self._write_db)
 
     def get_embedding(self, qid: str, model: str, version: str) -> Any | None:
         """Return the cached vector identity or None (lexical fallback).
@@ -729,6 +797,11 @@ class ToolMemory:
         return StoredEmbedding(qid=qid, model=model, version=version, vector=vector)
 
     def suggest_probes(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            self._refresh_for_read()
+            return self._suggest_probes_locked(name)
+
+    def _suggest_probes_locked(self, name: str) -> dict[str, Any]:
         node = self.tools.get(name)
         if not node:
             raise ValueError(f"unknown tool: {name}")
@@ -759,12 +832,15 @@ class ToolMemory:
                 "traces": {key: asdict(value) for key, value in self.traces.items()},
                 "strategies": {key: asdict(value) for key, value in self.strategies.items()},
                 "executions": {key: asdict(value) for key, value in self.executions.items()},
-            }
+            },
+            db=self._write_db,
         )
+        self._generation = self._store.generation(self._write_db)
 
     def _load(self) -> None:
         assert self._store is not None
-        payload = self._store.load()
+        payload, generation = self._store.load_snapshot(db=self._write_db)
+        self._generation = generation
         self.tools = {
             key: ToolNode(
                 name=value["name"],
@@ -1044,6 +1120,11 @@ class ToolMemory:
         """
         if max_age_days < 1:
             raise ValueError("max_age_days must be positive")
+        with self._lock:
+            self._refresh_for_read()
+            return self._reverification_due_locked(max_age_days)
+
+    def _reverification_due_locked(self, max_age_days: int) -> dict[str, Any]:
         now = datetime.now(UTC)
         due: list[dict[str, Any]] = []
         for qid, trace in self.traces.items():

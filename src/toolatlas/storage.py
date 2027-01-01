@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 
 SCHEMA_VERSION = "2"
+GENERATION_KEY = "memory_generation"
 
 
 class SQLiteStore:
@@ -15,6 +18,9 @@ class SQLiteStore:
     ``read_only=True`` opens the database through SQLite URI ``mode=ro`` with
     ``PRAGMA query_only=ON``: no directory creation, no schema
     initialization, no WAL-mode changes. Any write attempt raises.
+
+    Writable stores serialize snapshot replacements with ``BEGIN IMMEDIATE``
+    and bump ``memory_generation`` so other processes can detect updates.
     """
 
     def __init__(self, path: str | Path, read_only: bool = False) -> None:
@@ -32,15 +38,20 @@ class SQLiteStore:
     def connect(self) -> sqlite3.Connection:
         if self.read_only:
             connection = sqlite3.connect(f"file:{self.path.resolve()}?mode=ro", uri=True, timeout=10)
+            connection.isolation_level = None
             connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA busy_timeout=10000")
             return connection
         connection = sqlite3.connect(self.path, timeout=10)
+        connection.isolation_level = None
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=10000")
         return connection
 
     def _initialize(self) -> None:
-        with self.connect() as db:
+        db = self.connect()
+        try:
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS metadata (
@@ -88,49 +99,155 @@ class SQLiteStore:
                 "INSERT OR REPLACE INTO metadata(key, value) VALUES ('schema_version', ?)",
                 (SCHEMA_VERSION,),
             )
+            db.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)",
+                (GENERATION_KEY, "0"),
+            )
+        finally:
+            db.close()
 
-    def load(self) -> dict[str, dict[str, dict[str, Any]]]:
+    def generation(self, db: sqlite3.Connection | None = None) -> int:
+        """Return the snapshot generation, or 0 for pre-generation databases."""
+        owns = db is None
+        connection = db if db is not None else self.connect()
+        try:
+            try:
+                row = connection.execute(
+                    "SELECT value FROM metadata WHERE key=?", (GENERATION_KEY,)
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return 0
+            if not row:
+                return 0
+            try:
+                return int(row[0])
+            except (TypeError, ValueError):
+                return 0
+        finally:
+            if owns:
+                connection.close()
+
+    def _bump_generation(self, db: sqlite3.Connection) -> int:
+        next_generation = self.generation(db) + 1
+        db.execute(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+            (GENERATION_KEY, str(next_generation)),
+        )
+        return next_generation
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Hold SQLite's reserved lock for a full read-modify-write cycle."""
+        if self.read_only:
+            raise RuntimeError("frozen memory is read-only: mutation rejected")
+        connection = self.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.execute("COMMIT")
+        except Exception:
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            connection.close()
+
+    def load(self, db: sqlite3.Connection | None = None) -> dict[str, dict[str, dict[str, Any]]]:
         result: dict[str, dict[str, dict[str, Any]]] = {
             "tools": {}, "traces": {}, "strategies": {}, "executions": {}
         }
-        with self.connect() as db:
+        owns = db is None
+        connection = db if db is not None else self.connect()
+        started = False
+        try:
+            if owns:
+                connection.execute("BEGIN")
+                started = True
             for table, key in (
                 ("tools", "name"), ("traces", "qid"),
                 ("strategies", "sid"), ("executions", "execution_id")
             ):
-                for identifier, data in db.execute(f"SELECT {key}, data FROM {table}"):
+                for identifier, data in connection.execute(f"SELECT {key}, data FROM {table}"):
                     result[table][identifier] = json.loads(data)
-        return result
+            if started:
+                connection.execute("COMMIT")
+            return result
+        except Exception:
+            if started:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            if owns:
+                connection.close()
 
-    def save(self, payload: dict[str, dict[str, dict[str, Any]]]) -> None:
+    def load_snapshot(
+        self, db: sqlite3.Connection | None = None
+    ) -> tuple[dict[str, dict[str, dict[str, Any]]], int]:
+        """Load graph tables and generation from one consistent snapshot."""
+        owns = db is None
+        connection = db if db is not None else self.connect()
+        started = False
+        try:
+            if owns:
+                connection.execute("BEGIN")
+                started = True
+            payload = self.load(connection)
+            generation = self.generation(connection)
+            if started:
+                connection.execute("COMMIT")
+            return payload, generation
+        except Exception:
+            if started:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            if owns:
+                connection.close()
+
+    def save(
+        self,
+        payload: dict[str, dict[str, dict[str, Any]]],
+        db: sqlite3.Connection | None = None,
+    ) -> None:
         if self.read_only:
             raise RuntimeError("frozen memory is read-only: mutation rejected")
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        owns = db is None
+        connection = db if db is not None else self.connect()
+        try:
+            if owns:
+                connection.execute("BEGIN IMMEDIATE")
             for table in ("tools", "traces", "strategies", "executions"):
-                db.execute(f"DELETE FROM {table}")
-            db.executemany(
+                connection.execute(f"DELETE FROM {table}")
+            connection.executemany(
                 "INSERT INTO tools(name, status, fingerprint, data) VALUES (?, ?, ?, ?)",
                 [
                     (key, value["status"], value["schema_fingerprint"], json.dumps(value))
                     for key, value in payload["tools"].items()
                 ],
             )
-            db.executemany(
+            connection.executemany(
                 "INSERT INTO traces(qid, status, confidence, data) VALUES (?, ?, ?, ?)",
                 [
                     (key, value["status"], value["confidence"], json.dumps(value))
                     for key, value in payload["traces"].items()
                 ],
             )
-            db.executemany(
+            connection.executemany(
                 "INSERT INTO strategies(sid, status, confidence, data) VALUES (?, ?, ?, ?)",
                 [
                     (key, value["status"], value["confidence"], json.dumps(value))
                     for key, value in payload["strategies"].items()
                 ],
             )
-            db.executemany(
+            connection.executemany(
                 "INSERT INTO executions(execution_id, task_id, resolved, verified_at, data) VALUES (?, ?, ?, ?, ?)",
                 [
                     (
@@ -140,19 +257,49 @@ class SQLiteStore:
                     for key, value in payload["executions"].items()
                 ],
             )
+            self._bump_generation(connection)
+            if owns:
+                connection.execute("COMMIT")
+        except Exception:
+            if owns:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            if owns:
+                connection.close()
 
     def save_embedding(self, qid: str, model: str, version: str,
-                       vector: list[float]) -> None:
+                       vector: list[float],
+                       db: sqlite3.Connection | None = None) -> None:
         """Cache one provider vector. Frozen (read-only) stores reject writes."""
         if self.read_only:
             raise RuntimeError("frozen memory is read-only: mutation rejected")
         if not qid.strip() or not vector:
             raise ValueError("qid and a non-empty vector are required")
-        with self.connect() as db:
-            db.execute(
+        owns = db is None
+        connection = db if db is not None else self.connect()
+        try:
+            if owns:
+                connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
                 "INSERT OR REPLACE INTO embeddings(qid, model, version, dim, vector)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (qid, model, version, len(vector), json.dumps(vector)))
+            if owns:
+                connection.execute("COMMIT")
+        except Exception:
+            if owns:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            if owns:
+                connection.close()
 
     def get_embedding(self, qid: str, model: str,
                       version: str) -> list[float] | None:
@@ -161,20 +308,23 @@ class SQLiteStore:
         Version/model mismatches return None so retrieval falls back to
         lexical instead of comparing incomparable spaces.
         """
+        connection = self.connect()
         try:
-            with self.connect() as db:
-                row = db.execute(
+            try:
+                row = connection.execute(
                     "SELECT dim, vector FROM embeddings"
                     " WHERE qid = ? AND model = ? AND version = ?",
                     (qid, model, version)).fetchone()
-        except sqlite3.OperationalError:
-            return None  # database predates the embeddings table
-        if not row:
-            return None
-        try:
-            vector = json.loads(row[1])
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(vector, list) or len(vector) != row[0]:
-            return None
-        return [float(value) for value in vector]
+            except sqlite3.OperationalError:
+                return None  # database predates the embeddings table
+            if not row:
+                return None
+            try:
+                vector = json.loads(row[1])
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(vector, list) or len(vector) != row[0]:
+                return None
+            return [float(value) for value in vector]
+        finally:
+            connection.close()
