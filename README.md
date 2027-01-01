@@ -3,7 +3,7 @@
 [![Python >=3.11](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![MCP Compliant](https://img.shields.io/badge/MCP-2.0+-green.svg)](https://modelcontextprotocol.io/)
-[![Tests: 137 Passed](https://img.shields.io/badge/tests-137%20passed-brightgreen.svg)](tests/)
+[![Tests: 141 Passed](https://img.shields.io/badge/tests-141%20passed-brightgreen.svg)](tests/)
 
 An implementation and extension of **ToolAtlas: Learning Once, Reusing Everywhere with Tool-Side Memory** ([arXiv:2607.11126](https://arxiv.org/abs/2607.11126)).
 
@@ -353,7 +353,7 @@ python -m venv .venv
 npm install
 ```
 
-### 2. Run Test Suite (137 Tests)
+### 2. Run Test Suite (141 Tests)
 ```powershell
 .\.venv\Scripts\python -m pytest -q
 ```
@@ -386,7 +386,7 @@ npm install
 ToolMem/
 ├── src/toolatlas/                # Core implementation
 │   ├── memory.py                 # ToolMemory core (traces, capabilities, strategies)
-│   ├── storage.py                # SQLite/WAL persistence & embeddings sidecar
+│   ├── storage.py                # SQLite/WAL persistence, multi-process writes
 │   ├── memory_server.py          # FastMCP server exposing memory tools
 │   ├── tool_filter.py            # Dynamic schema pruning (4.2k -> 650 tokens)
 │   ├── guidance_render.py        # Token-capped, conventions-first guidance renderer
@@ -400,7 +400,7 @@ ToolMem/
 │   ├── mcpmark_postgres_diag_ab.py # PostgreSQL Diagnostics live LLM A/B harness
 │   ├── llm_ab_data_analysis.py   # Synthetic sales data analysis live A/B harness
 │   └── paper_benchmark.py        # Deterministic paper-protocol control harness
-├── tests/                        # 137 unit and hermetic integration tests
+├── tests/                        # 141 unit and hermetic integration tests
 ├── benchmarks/
 │   ├── official/                 # Official task snapshots and verifiers
 │   └── results/                  # Machine-readable reports and cross-model markdown analyses
